@@ -32,7 +32,8 @@ jobs:
         run: shinylive assets download 
       - name: Export app
         run: |
-          shinylive export app _site
+          # Template params set the page title and label the app iframe (Section 508).
+          shinylive export app _site --template-params shinylive-template-params.json
           touch _site/.nojekyll
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3

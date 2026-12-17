@@ -1,0 +1,4 @@
+{
+  "title": "IPC Ring Mapper",
+  "include_after_body": "<script>/* Section 508 (WCAG 4.1.2): Shinylive renders the app in an untitled iframe; give it an accessible name. */ new MutationObserver(function (_, obs) { var f = document.querySelector('iframe.app-frame'); if (f) { f.setAttribute('title', 'IPC Ring Mapper application'); obs.disconnect(); } }).observe(document.body, { childList: true, subtree: true });</script>"
+}

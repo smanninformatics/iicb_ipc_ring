@@ -15,6 +15,7 @@
 
 import re
 import sys
+import traceback
 import math
 import json
 import asyncio
@@ -26,6 +27,7 @@ import numpy as np
 import pandas as pd
 from folium.plugins import MarkerCluster
 from shiny import reactive
+from shiny.session import get_current_session
 from shiny import ui as core_ui                       # returns HTML (for renders)
 from shiny.express import input, render, ui           # context managers (page)
 
@@ -207,6 +209,71 @@ def _swatch(color, label):
             f'display:inline-block;margin-right:5px;border:1px solid #555;"></span>'
             f'{label}</span>')
 
+# ---------------------------------------------------------------- a11y assets
+# Section 508 / WCAG 2.0 AA support code injected into <head>.
+A11Y_CSS = """
+/* Section headings are real <h2>s (WCAG 1.3.1) but keep the card-header look. */
+.card-header h2 { font-size: 1rem; font-weight: 500; margin: 0; }
+"""
+
+A11Y_JS = """
+document.addEventListener('DOMContentLoaded', function () {
+  // Shiny's toast notifications are not live regions, and Shiny removes the
+  // notification panel whenever it empties, so mirror each toast's text into
+  // persistent screen-reader-only live regions (errors/warnings: assertive).
+  function region(id, role, live) {
+    var el = document.createElement('div');
+    el.id = id; el.className = 'visually-hidden';
+    el.setAttribute('role', role); el.setAttribute('aria-live', live);
+    el.setAttribute('aria-atomic', 'true');
+    document.body.appendChild(el);
+    return el;
+  }
+  var politeRegion = region('sr-status', 'status', 'polite');
+  var alertRegion = region('sr-alert', 'alert', 'assertive');
+  function announce(el, msg) {
+    el.textContent = '';
+    setTimeout(function () { el.textContent = msg; }, 50);
+  }
+  new MutationObserver(function (mutations) {
+    mutations.forEach(function (m) {
+      m.addedNodes.forEach(function (n) {
+        if (n.nodeType !== 1) return;
+        var note = n.matches('.shiny-notification') ? n
+                   : n.querySelector('.shiny-notification');
+        if (!note) return;
+        // Shiny fills in the text and type class just after inserting the
+        // element, so read it on the next tick (and never the "×" button).
+        setTimeout(function () {
+          var text = note.querySelector('.shiny-notification-content-text');
+          var msg = text ? text.textContent.trim() : '';
+          if (!msg) return;
+          var urgent = /shiny-notification-(error|warning)/.test(note.className);
+          announce(urgent ? alertRegion : politeRegion, msg);
+        }, 100);
+      });
+    });
+  }).observe(document.body, { childList: true, subtree: true });
+
+  // Server-driven aria-invalid / aria-describedby for form fields (WCAG 3.3.1).
+  if (window.Shiny && Shiny.addCustomMessageHandler) {
+    Shiny.addCustomMessageHandler('set_aria_invalid', function (msg) {
+      Object.keys(msg.fields).forEach(function (id) {
+        var el = document.getElementById(id);
+        if (!el) return;
+        if (msg.fields[id]) {
+          el.setAttribute('aria-invalid', 'true');
+          el.setAttribute('aria-describedby', msg.describedby);
+        } else {
+          el.removeAttribute('aria-invalid');
+          el.removeAttribute('aria-describedby');
+        }
+      });
+    });
+  }
+});
+"""
+
 LEGEND_HTML = (
     '<div style="display:flex;flex-wrap:wrap;row-gap:4px;font-size:0.85em;'
     'margin-top:8px;border-top:1px solid #eee;padding-top:6px;">'
@@ -223,6 +290,7 @@ LEGEND_HTML = (
 # ---------------------------------------------------------------- state
 facdf = reactive.value(pd.DataFrame())
 case_location = reactive.value(None)   # {"lat","lon","id"} — set by button only
+coord_errors = reactive.value([])      # inline validation messages (WCAG 3.3.1)
 osm_cache = reactive.value({"lat": None, "lon": None, "radius": 0,
                             "data": pd.DataFrame(), "loading": False})
 
@@ -584,16 +652,31 @@ def load_data():
 
 @reactive.effect
 @reactive.event(input.save_case_headers)
-def save_location():
-    try:
-        lat, lon = float(input.lat()), float(input.long())
-    except (ValueError, TypeError):
-        ui.notification_show("Enter valid numeric coordinates.", type="error")
+async def save_location():
+    errors, bad = [], {"lat": False, "long": False}
+    coords = {}
+    for fid, name, lim, eg in (("lat", "Latitude", 90, "39.7392"),
+                               ("long", "Longitude", 180, "-104.9903")):
+        raw = (input[fid]() or "").strip()
+        try:
+            val = float(raw)
+        except ValueError:
+            errors.append(f"{name} must be a number, for example {eg}."
+                          if raw else f"{name} is required.")
+            bad[fid] = True
+            continue
+        if not -lim <= val <= lim:
+            errors.append(f"{name} must be between -{lim} and {lim}.")
+            bad[fid] = True
+            continue
+        coords[fid] = val
+    coord_errors.set(errors)
+    await get_current_session().send_custom_message(
+        "set_aria_invalid", {"fields": bad, "describedby": "coord_error"})
+    if errors:
         return
-    if not (-90 <= lat <= 90 and -180 <= lon <= 180):
-        ui.notification_show("Coordinates out of range.", type="error")
-        return
-    case_location.set({"lat": lat, "lon": lon, "id": (input.case_id() or "Case")})
+    case_location.set({"lat": coords["lat"], "lon": coords["long"],
+                       "id": (input.case_id() or "Case")})
 
 
 @reactive.effect
@@ -610,12 +693,13 @@ def clear_all_filters():
     ui.update_selectize("cat_picker", selected=[])
 
 # ---------------------------------------------------------------- UI
-ui.page_opts(title="IPC Ring Mapper", fillable=False)
+ui.page_opts(title="IPC Ring Mapper", fillable=False, lang="en")
+ui.head_content(ui.tags.style(A11Y_CSS), ui.tags.script(A11Y_JS))
 
 # ---- sidebar: facility data only ----
 with ui.sidebar(width=340):
-    ui.h5("Facility Data")
-    ui.input_file("csv", None, accept=".csv")
+    ui.h2("Facility Data", class_="h5")
+    ui.input_file("csv", "Facility CSV file", accept=".csv")
     ui.input_action_button("process", "Process", class_="btn-primary w-100")
 
     @render.ui
@@ -651,7 +735,7 @@ with ui.sidebar(width=340):
 
 # ---- case location + map options, visible above the map ----
 with ui.card(fill=False, class_="mb-3"):
-    ui.card_header("Case Location")
+    ui.card_header(ui.h2("Case Location"))
 
     ui.input_text("geo_search", "Search by address or place name",
                   placeholder="e.g. Denver Health, Denver CO",
@@ -667,8 +751,17 @@ with ui.card(fill=False, class_="mb-3"):
     ui.input_action_button("save_case_headers", "Set Location",
                            class_="btn-primary", width="220px")
 
+    @render.ui
+    def coord_error():
+        errs = coord_errors.get()
+        if not errs:
+            return None
+        return core_ui.div(
+            core_ui.tags.strong("Location not set: "), " ".join(errs),
+            role="alert", class_="text-danger mt-2")
+
 with ui.card(fill=False, class_="mb-3"):
-    ui.card_header("Map Options")
+    ui.card_header(ui.h2("Map Options"))
     with ui.layout_column_wrap(width="280px", fill=False):
         ui.input_slider("radius", "Radius (km)", 0.5, OSM_FETCH_RADIUS_KM, 1, step=0.5)
 
@@ -689,7 +782,7 @@ with ui.card(fill=False, class_="mb-3"):
 
 # ---- summary + legend (own card so map re-renders don't flash it) ----
 with ui.card(fill=False, class_="mb-3"):
-    ui.card_header("Summary")
+    ui.card_header(ui.h2("Summary"))
 
     @render.text
     def mapping_stats():
@@ -730,86 +823,94 @@ with ui.card(fill=False, class_="mb-3"):
 
 # ---- map ----
 with ui.card(full_screen=True, height="560px"):
-    ui.card_header("Map")
+    ui.card_header(ui.h2("Map"))
 
-    @render.ui
-    def map_display():
-        loc = case_location.get()
-        if loc is None:
-            return core_ui.div(
-                "The map will appear once a case location is set.",
-                class_="text-muted p-3")
-        cols = column_map()   # may be None when no facility file is loaded — that's fine
-        try:
-            m = folium.Map(location=[loc["lat"], loc["lon"]], zoom_start=12)
-            folium.Marker([loc["lat"], loc["lon"]], tooltip=loc["id"],
-                          icon=folium.Icon(color="blue", icon="user")).add_to(m)
-            folium.Circle([loc["lat"], loc["lon"]],
-                          radius=input.radius() * 1000,
-                          color="red", fill=False).add_to(m)
+    # Explicit container so the map is NOT a live region: Shiny marks outputs
+    # aria-live="polite" by default, which would re-announce on every redraw.
+    with ui.hold():
+        @render.ui
+        def map_display():
+            loc = case_location.get()
+            if loc is None:
+                return core_ui.div(
+                    "The map will appear once a case location is set.",
+                    class_="text-muted p-3")
+            cols = column_map()   # may be None when no facility file is loaded — that's fine
+            try:
+                m = folium.Map(location=[loc["lat"], loc["lon"]], zoom_start=12)
+                folium.Marker([loc["lat"], loc["lon"]], tooltip=loc["id"],
+                              icon=folium.Icon(color="blue", icon="user")).add_to(m)
+                folium.Circle([loc["lat"], loc["lon"]],
+                              radius=input.radius() * 1000,
+                              color="red", fill=False).add_to(m)
 
-            # ---- uploaded facilities (only when a file is mapped) ----
-            ring = display_data()
-            if (cols is not None and not ring.empty
-                    and cols["lat"] in ring.columns and "distance" in ring.columns):
-                lats = ring[cols["lat"]].values
-                lons_arr = ring[cols["lon"]].values
-                dists = ring["distance"].values
-                ids = (ring[cols["id"]].values
-                       if cols["id"] and cols["id"] in ring.columns
-                       else np.arange(len(ring)))
+                # ---- uploaded facilities (only when a file is mapped) ----
+                ring = display_data()
+                if (cols is not None and not ring.empty
+                        and cols["lat"] in ring.columns and "distance" in ring.columns):
+                    lats = ring[cols["lat"]].values
+                    lons_arr = ring[cols["lon"]].values
+                    dists = ring["distance"].values
+                    ids = (ring[cols["id"]].values
+                           if cols["id"] and cols["id"] in ring.columns
+                           else np.arange(len(ring)))
 
-                if cols["score"] and cols["score"] in ring.columns:
-                    scores = pd.to_numeric(ring[cols["score"]],
-                                           errors="coerce").values
-                    colors = np.select(
-                        [pd.isna(scores), scores < 50, scores < 80],
-                        ["gray", "red", "orange"], default="green")
-                    labels = [
-                        (f"{ids[i]}: {scores[i]:.1f} ({dists[i]:.2f} km)"
-                         if not pd.isna(scores[i])
-                         else f"{ids[i]} — unscored ({dists[i]:.2f} km)")
-                        for i in range(len(ring))]
-                else:
-                    colors = np.full(len(ring), "cadetblue")
-                    labels = [f"{ids[i]} ({dists[i]:.2f} km)"
-                              for i in range(len(ring))]
+                    if cols["score"] and cols["score"] in ring.columns:
+                        scores = pd.to_numeric(ring[cols["score"]],
+                                               errors="coerce").values
+                        colors = np.select(
+                            [pd.isna(scores), scores < 50, scores < 80],
+                            ["gray", "red", "orange"], default="green")
+                        labels = [
+                            (f"{ids[i]}: {scores[i]:.1f} ({dists[i]:.2f} km)"
+                             if not pd.isna(scores[i])
+                             else f"{ids[i]} — unscored ({dists[i]:.2f} km)")
+                            for i in range(len(ring))]
+                    else:
+                        colors = np.full(len(ring), "cadetblue")
+                        labels = [f"{ids[i]} ({dists[i]:.2f} km)"
+                                  for i in range(len(ring))]
 
-                container = (MarkerCluster().add_to(m)
-                             if len(ring) > CLUSTER_THRESHOLD else m)
-                for i in range(len(ring)):
-                    folium.CircleMarker(
-                        [lats[i], lons_arr[i]], radius=6, color=colors[i],
-                        fill=True, fill_opacity=0.85, tooltip=labels[i],
-                    ).add_to(container)
-
-                # table row selection -> bold highlight ring
-                sel = selected_rows()
-                if not sel.empty and cols["lat"] in sel.columns:
-                    for _, row in sel.iterrows():
+                    container = (MarkerCluster().add_to(m)
+                                 if len(ring) > CLUSTER_THRESHOLD else m)
+                    for i in range(len(ring)):
                         folium.CircleMarker(
-                            [row[cols["lat"]], row[cols["lon"]]],
-                            radius=11, color="#000", weight=3, fill=False,
-                            tooltip="Selected in table",
-                        ).add_to(m)
+                            [lats[i], lons_arr[i]], radius=6, color=colors[i],
+                            fill=True, fill_opacity=0.85, tooltip=labels[i],
+                        ).add_to(container)
 
-            # ---- OSM facilities (always drawn when a location is set) ----
-            for _, row in plotted_osm_data().iterrows():
-                folium.CircleMarker(
-                    [row["lat"], row["lon"]], radius=5, color="purple",
-                    fill=True, fill_opacity=0.7,
-                    tooltip=f"OSM: {row['name']} ({row['amenity']})",
-                ).add_to(m)
+                    # table row selection -> bold highlight ring
+                    sel = selected_rows()
+                    if not sel.empty and cols["lat"] in sel.columns:
+                        for _, row in sel.iterrows():
+                            folium.CircleMarker(
+                                [row[cols["lat"]], row[cols["lon"]]],
+                                radius=11, color="#000", weight=3, fill=False,
+                                tooltip="Selected in table",
+                            ).add_to(m)
 
-            return core_ui.HTML(m._repr_html_())
-        except Exception as e:
-            import traceback
-            return core_ui.div(f"Error creating map: {e}",
-                               core_ui.tags.pre(traceback.format_exc()))
-            
+                # ---- OSM facilities (always drawn when a location is set) ----
+                for _, row in plotted_osm_data().iterrows():
+                    folium.CircleMarker(
+                        [row["lat"], row["lon"]], radius=5, color="purple",
+                        fill=True, fill_opacity=0.7,
+                        tooltip=f"OSM: {row['name']} ({row['amenity']})",
+                    ).add_to(m)
+
+                return core_ui.HTML(m._repr_html_())
+            except Exception:
+                traceback.print_exc()          # full detail goes to the server log
+                return core_ui.div(
+                    core_ui.tags.strong("The map could not be drawn. "),
+                    "Check that the latitude and longitude columns contain "
+                    "valid decimal-degree values, then try again.",
+                    role="alert", class_="text-danger p-3")
+
+    core_ui.output_ui("map_display", **{"aria-live": "off"})
+
 # ---- filters + table ----
 with ui.card(full_screen=True):                 # no fixed height → no overlap
-    ui.card_header("Facilities")
+    ui.card_header(ui.h2("Facilities"))
 
     with ui.accordion(id="filter_panel", open="filters"):
         with ui.accordion_panel("🔍 Filters", value="filters"):
