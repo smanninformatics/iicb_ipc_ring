@@ -1,0 +1,52 @@
+# Pinned dependencies for the Posit Connect deployment (Python 3.12).
+# Generated with: uv pip compile requirements.txt -p 3.12 --no-header --no-annotate
+# requirements.txt stays unpinned on purpose: Shinylive (GitHub Pages) supplies
+# its own Pyodide builds of pandas/numpy, and exact pins can fail to install there.
+# After editing requirements.txt, regenerate this file AND manifest.json:
+#   rsconnect write-manifest shiny . -r requirements-connect.txt \
+#     --override-python-version 3.12 -o
+
+annotated-types==0.8.0
+anyio==4.16.0
+asgiref==3.14.0
+branca==0.8.2
+certifi==2026.11.20
+charset-normalizer==3.5.3
+click==8.5.1
+folium==1.0.0
+h11==0.16.0
+htmltools==0.7.0
+idna==3.22
+jinja2==3.1.6
+linkify-it-py==2.2.2
+markdown-it-py==4.4.0
+markupsafe==3.0.4
+mdit-py-plugins==0.8.0
+mdurl==0.1.2
+narwhals==2.31.0
+numpy==2.5.5
+opentelemetry-api==1.46.2
+orjson==3.13.0
+packaging==26.4
+pandas==3.1.2
+platformdirs==4.15.1
+prompt-toolkit==3.0.53
+pydantic==2.14.4
+pydantic-core==2.50.5
+python-dateutil==4.0.0
+python-multipart==0.0.36
+questionary==2.1.1
+requests==2.34.2
+setuptools==84.2.1
+shiny==1.10.1
+shinychat==0.8.0
+starlette==1.10.0
+typing-extensions==4.16.0
+typing-inspection==0.4.5
+tzdata==2026.6
+urllib3==2.8.1
+uvicorn==0.58.0
+watchfiles==1.3.0
+wcwidth==0.9.6
+websockets==17.4
+xyzservices==2026.9.1
