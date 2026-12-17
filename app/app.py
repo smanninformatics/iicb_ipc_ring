@@ -1,10 +1,10 @@
 # app.py — Facility Proximity Mapper
 # Runs on shinylive.io (Pyodide) AND server-hosted Shiny from the same file.
 #
-# Requires: shiny >= 1.0 (DataGrid selection + data_view), folium, osmnx
-#   requirements.txt (second file on shinylive.io):
-#       osmnx
-#       folium
+# Requires: shiny >= 1.0 (DataGrid selection + data_view), folium
+#   OSM data comes straight from the Overpass / Nominatim HTTP APIs — no osmnx
+#   (osmnx pulls in geopandas/shapely/pyproj/networkx, which made the shinylive
+#   bundle very slow to load and blocked the browser while fetching).
 #
 # NOTE (Shiny Express): any bare module-level expression that returns a
 # non-None, non-tag value gets collected into the page UI and crashes
@@ -16,12 +16,13 @@
 import re
 import sys
 import math
+import json
 import asyncio
-from functools import lru_cache
+import urllib.parse
+import urllib.request
 
 import folium
 import numpy as np
-import osmnx as ox
 import pandas as pd
 from folium.plugins import MarkerCluster
 from shiny import reactive
@@ -37,15 +38,28 @@ if not IS_PYODIDE:
     executor = ThreadPoolExecutor(max_workers=2)
     _ = atexit.register(executor.shutdown, wait=False)  # assign — Express collects
 else:
-    executor = None   # no OS threads in WASM; fetch runs synchronously instead
+    executor = None   # no OS threads in WASM; HTTP uses async browser fetch
 
 # ---------------------------------------------------------------- config
-ox.settings.use_cache = True
-ox.settings.cache_folder = "./cache"   # MEMFS in Pyodide: ephemeral per session
-ox.settings.timeout = 30
-
 CLUSTER_THRESHOLD = 400       # above this many markers, wrap in MarkerCluster
-OSM_FETCH_RADIUS_KM = 20      # fetch once at max radius; filter reactively
+OSM_FETCH_RADIUS_KM = 20      # max slider radius
+# Fetch in coarse radius buckets: a small query first, re-fetch only when the
+# slider grows past what was already fetched (at most 3 fetches per location).
+OSM_RADIUS_BUCKETS_KM = (5, 10, 20)
+OSM_AMENITIES = ("hospital", "clinic", "doctors", "pharmacy")
+
+# Public Overpass endpoints. The main server is frequently overloaded, so we
+# "hedge": start the first, and if it hasn't answered after OVERPASS_HEDGE_S,
+# also start the next one. First successful response wins.
+OVERPASS_URLS = (
+    "https://overpass-api.de/api/interpreter",
+    "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
+    "https://overpass.private.coffee/api/interpreter",
+)
+OVERPASS_HEDGE_S = 5
+OVERPASS_TIMEOUT_S = 40
+NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
+USER_AGENT = "iicb-ipc-ring-map/1.0"   # used server-side; browsers set their own
 PREVIEW_ROWS = 200
 MAX_CATEGORY_LEVELS = 30      # text col with more uniques than this isn't "categorical"
 
@@ -59,11 +73,12 @@ def haversine(lat1, lon1, lat2, lon2):
     return R * 2 * np.arcsin(np.sqrt(np.clip(a, 0, 1)))
 
 
-def get_geometry_coords(geom):
-    if geom.geom_type == "Point":
-        return geom.y, geom.x
-    pt = geom.representative_point()
-    return pt.y, pt.x
+def osm_bucket_km(radius_km):
+    """Smallest fetch bucket covering the requested radius."""
+    for b in OSM_RADIUS_BUCKETS_KM:
+        if radius_km <= b:
+            return b
+    return OSM_RADIUS_BUCKETS_KM[-1]
 
 
 def _guess(cols, *keywords):
@@ -80,28 +95,96 @@ def _slug(name: str) -> str:
     return re.sub(r"\W+", "_", str(name)).strip("_").lower()
 
 
-@lru_cache(maxsize=50)
-def fetch_osm_cached(lat_rounded, lon_rounded, radius_m):
-    """Fetch OSM healthcare POIs, cached by ~1km-rounded coordinates."""
+# ---------------------------------------------------------------- HTTP
+async def _http_text(url, data=None, timeout=OVERPASS_TIMEOUT_S):
+    """GET (or form-POST when `data` is given) returning the body as text.
+    Pyodide: non-blocking browser fetch. Server: urllib in a worker thread."""
+    body = urllib.parse.urlencode(data) if data is not None else None
+    if IS_PYODIDE:
+        from pyodide.http import pyfetch
+        kw = {"method": "GET"}
+        if body is not None:
+            kw = {"method": "POST", "body": body,
+                  "headers": {"Content-Type": "application/x-www-form-urlencoded"}}
+
+        async def _go():
+            r = await pyfetch(url, **kw)
+            if not r.ok:
+                raise IOError(f"HTTP {r.status} from {url}")
+            return await r.string()
+        return await asyncio.wait_for(_go(), timeout)
+
+    def _go_sync():
+        req = urllib.request.Request(
+            url, data=body.encode() if body is not None else None,
+            headers={"User-Agent": USER_AGENT})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.read().decode()
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(executor, _go_sync)
+
+
+async def _overpass_hedged(query):
+    """Query Overpass mirrors with staggered starts; return first good JSON."""
+    pending, errors = set(), []
+    urls = list(OVERPASS_URLS)
+
+    async def _one(u):
+        return json.loads(await _http_text(u, {"data": query}))
+
     try:
-        tags = {"amenity": ["hospital", "clinic", "doctors", "pharmacy"]}
-        pois = ox.features_from_point((lat_rounded, lon_rounded),
-                                      tags=tags, dist=radius_m)
-        if pois.empty:
-            return None
-        coords = [get_geometry_coords(g) for g in pois.geometry]
-        n = len(pois)
-        return {
-            "lats": np.array([c[0] for c in coords]),
-            "lons": np.array([c[1] for c in coords]),
-            "names": (pois["name"].fillna("Facility").values
-                      if "name" in pois.columns else np.full(n, "Facility")),
-            "amenities": (pois["amenity"].fillna("healthcare").values
-                          if "amenity" in pois.columns
-                          else np.full(n, "healthcare")),
-        }
+        while urls or pending:
+            if urls:
+                pending.add(asyncio.ensure_future(_one(urls.pop(0))))
+            done, pending = await asyncio.wait(
+                pending, timeout=OVERPASS_HEDGE_S if urls else None,
+                return_when=asyncio.FIRST_COMPLETED)
+            for t in done:
+                if t.exception() is None:
+                    return t.result()
+                errors.append(t.exception())
+        raise IOError(f"All Overpass endpoints failed: {errors}")
+    finally:
+        for t in pending:
+            t.cancel()
+
+
+_osm_raw_cache = {}   # (lat_r, lon_r, radius_m) -> parsed arrays (per session/process)
+
+
+async def fetch_osm(lat_rounded, lon_rounded, radius_m):
+    """Fetch OSM healthcare POIs (nodes + way/relation centroids)."""
+    key = (lat_rounded, lon_rounded, radius_m)
+    if key in _osm_raw_cache:
+        return _osm_raw_cache[key]
+    amen = "|".join(OSM_AMENITIES)
+    query = (f'[out:json][timeout:{OVERPASS_TIMEOUT_S - 5}];'
+             f'nwr["amenity"~"^({amen})$"]'
+             f'(around:{radius_m},{lat_rounded},{lon_rounded});'
+             f'out center tags;')
+    try:
+        elements = (await _overpass_hedged(query)).get("elements", [])
     except Exception:
+        return "error"
+    lats, lons, names, amens = [], [], [], []
+    for el in elements:
+        if "lat" in el:
+            la, lo = el["lat"], el["lon"]
+        elif "center" in el:
+            la, lo = el["center"]["lat"], el["center"]["lon"]
+        else:
+            continue
+        tags = el.get("tags", {})
+        lats.append(la); lons.append(lo)
+        names.append(tags.get("name", "Facility"))
+        amens.append(tags.get("amenity", "healthcare"))
+    if not lats:
         return None
+    result = {"lats": np.array(lats), "lons": np.array(lons),
+              "names": np.array(names, dtype=object),
+              "amenities": np.array(amens, dtype=object)}
+    _osm_raw_cache[key] = result
+    return result
 
 
 def process_osm_result(osm_result, lat, lon, max_radius):
@@ -140,7 +223,7 @@ LEGEND_HTML = (
 # ---------------------------------------------------------------- state
 facdf = reactive.value(pd.DataFrame())
 case_location = reactive.value(None)   # {"lat","lon","id"} — set by button only
-osm_cache = reactive.value({"lat": None, "lon": None,
+osm_cache = reactive.value({"lat": None, "lon": None, "radius": 0,
                             "data": pd.DataFrame(), "loading": False})
 
 # ---------------------------------------------------------------- calcs
@@ -358,42 +441,69 @@ def osm_loading():
 @reactive.extended_task
 async def fetch_osm_async(lat, lon, max_radius):
     lat_r, lon_r = round(lat, 2), round(lon, 2)
-    radius_m = int(max_radius * 1100)
-    if IS_PYODIDE:
-        # Single-threaded WASM: yield so 'loading…' paints before we block.
-        await asyncio.sleep(0.05)
-        result = fetch_osm_cached(lat_r, lon_r, radius_m)
-    else:
-        loop = asyncio.get_running_loop()
-        result = await loop.run_in_executor(
-            executor, fetch_osm_cached, lat_r, lon_r, radius_m)
+    # +1.5 km pad covers the ≤~0.8 km offset introduced by rounding.
+    radius_m = int(max_radius * 1000 + 1500)
+    result = await fetch_osm(lat_r, lon_r, radius_m)
+    if result == "error":
+        return lat, lon, None, pd.DataFrame()
     # Coordinates travel WITH the result — fixes stale-cache race on location change.
-    return lat, lon, process_osm_result(result, lat, lon, max_radius)
+    return lat, lon, max_radius, process_osm_result(result, lat, lon, max_radius)
 
 
 @reactive.effect
 def update_osm_cache():
     res = fetch_osm_async.result()
     if res is not None:
-        lat, lon, df = res
-        osm_cache.set({"lat": lat, "lon": lon, "data": df, "loading": False})
+        lat, lon, radius, df = res
+        with reactive.isolate():   # react ONLY to new task results
+            loc = case_location.get()
+            osm_on = input.osm()
+            want = input.radius()
+        if loc is None or (loc["lat"], loc["lon"]) != (lat, lon):
+            return   # stale result for a previous location
+        if radius is None:
+            ui.notification_show(
+                "OpenStreetMap servers are busy or unreachable — try "
+                "'Refresh OSM' in a moment.", type="warning", duration=6)
+            with reactive.isolate():
+                prev = osm_cache.get()
+            osm_cache.set({**prev, "loading": False})
+            return
+        osm_cache.set({"lat": lat, "lon": lon, "radius": radius,
+                       "data": df, "loading": False})
+        if osm_on and want > radius:   # slider moved past bucket mid-fetch
+            _start_osm_fetch(loc, want)
+
+
+def _start_osm_fetch(loc, radius_km):
+    with reactive.isolate():
+        prev = osm_cache.get()
+    same_place = (prev["lat"], prev["lon"]) == (loc["lat"], loc["lon"])
+    # Keep the current markers on screen while a larger radius loads.
+    osm_cache.set({"lat": loc["lat"], "lon": loc["lon"],
+                   "radius": prev["radius"] if same_place else 0,
+                   "data": prev["data"] if same_place else pd.DataFrame(),
+                   "loading": True})
+    # ExtendedTask QUEUES calls made while a run is in flight, so a slow/hung
+    # request would make Refresh or a new location wait behind it. Supersede it.
+    fetch_osm_async.cancel()
+    fetch_osm_async(loc["lat"], loc["lon"], osm_bucket_km(radius_km))
 
 
 @reactive.effect
-@reactive.event(case_location, input.osm)
+@reactive.event(case_location, input.osm, input.radius)
 def trigger_osm_fetch():
     if not input.osm():
         return
     loc = case_location.get()
     if loc is None:
         return
-    cache = osm_cache.get()
+    with reactive.isolate():
+        cache = osm_cache.get()
     if (cache["lat"] == loc["lat"] and cache["lon"] == loc["lon"]
-            and not cache["data"].empty):
-        return
-    osm_cache.set({"lat": loc["lat"], "lon": loc["lon"],
-                   "data": pd.DataFrame(), "loading": True})
-    fetch_osm_async(loc["lat"], loc["lon"], OSM_FETCH_RADIUS_KM)
+            and (cache["loading"] or cache["radius"] >= input.radius())):
+        return   # already fetched (or fetching) enough for this radius
+    _start_osm_fetch(loc, input.radius())
 
 
 @reactive.effect
@@ -401,26 +511,29 @@ def trigger_osm_fetch():
 def manual_osm_refresh():
     loc = case_location.get()
     if loc is None:
+        ui.notification_show("Set a case location first.", type="warning")
         return
-    fetch_osm_cached.cache_clear()
-    osm_cache.set({"lat": None, "lon": None,
-                   "data": pd.DataFrame(), "loading": True})
-    fetch_osm_async(loc["lat"], loc["lon"], OSM_FETCH_RADIUS_KM)
+    if not input.osm():
+        ui.update_checkbox("osm", value=True)   # refreshing implies wanting OSM
+    ui.notification_show("Refreshing OpenStreetMap facilities…", duration=3)
+    _osm_raw_cache.clear()
+    osm_cache.set({"lat": None, "lon": None, "radius": 0,
+                   "data": pd.DataFrame(), "loading": False})
+    _start_osm_fetch(loc, input.radius())
 
 @reactive.extended_task
 async def geocode_async(query):
-    """Resolve a place/address to coordinates via OSM Nominatim (osmnx)."""
-    def _do():
-        try:
-            lat, lon = ox.geocode(query)      # raises if not found
-            return {"lat": float(lat), "lon": float(lon), "query": query}
-        except Exception:
+    """Resolve a place/address to coordinates via OSM Nominatim."""
+    try:
+        url = NOMINATIM_URL + "?" + urllib.parse.urlencode(
+            {"q": query, "format": "json", "limit": 1})
+        hits = json.loads(await _http_text(url, timeout=15))
+        if not hits:
             return None
-    if IS_PYODIDE:
-        await asyncio.sleep(0.05)             # let 'searching…' paint first
-        return _do()
-    loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(executor, _do)
+        return {"lat": float(hits[0]["lat"]), "lon": float(hits[0]["lon"]),
+                "query": query}
+    except Exception:
+        return None
 
 @reactive.effect
 @reactive.event(input.geo_go)

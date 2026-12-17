@@ -3,10 +3,5 @@ pandas
 folium
 branca
 numpy
-osmnx
-geopandas
-requests
 jinja2
-pyproj
-networkx
 xyzservices
