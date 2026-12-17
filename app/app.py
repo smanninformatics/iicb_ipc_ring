@@ -97,6 +97,30 @@ def _slug(name: str) -> str:
     return re.sub(r"\W+", "_", str(name)).strip("_").lower()
 
 
+def slider_with_box(sid, label, lo, hi, value, step=None):
+    """Visual slider paired with labelled number box(es) (Section 508).
+
+    ion.rangeSlider has no ARIA, so the number box is the accessible control
+    and A11Y_JS hides the slider from assistive tech. The slider (id=`sid`)
+    stays the source of truth the server reads; boxes are `sid__from` and,
+    for range sliders, `sid__to`. Sync happens client-side in A11Y_JS.
+    """
+    slider = core_ui.input_slider(sid, None, lo, hi, value, step=step,
+                                  width="100%")
+    if not isinstance(value, (tuple, list)):
+        box = core_ui.input_numeric(f"{sid}__from", label, value,
+                                    min=lo, max=hi, step=step, width="160px")
+        return core_ui.div(box, slider, class_="a11y-slider-pair")
+    boxes = core_ui.div(
+        core_ui.input_numeric(f"{sid}__from", "Minimum", value[0],
+                              min=lo, max=hi, step=step, width="120px"),
+        core_ui.input_numeric(f"{sid}__to", "Maximum", value[1],
+                              min=lo, max=hi, step=step, width="120px"),
+        class_="d-flex gap-2")
+    return core_ui.tags.fieldset(core_ui.tags.legend(label), boxes, slider,
+                                 class_="a11y-slider-pair")
+
+
 # ---------------------------------------------------------------- HTTP
 async def _http_text(url, data=None, timeout=OVERPASS_TIMEOUT_S):
     """GET (or form-POST when `data` is given) returning the body as text.
@@ -214,6 +238,9 @@ def _swatch(color, label):
 A11Y_CSS = """
 /* Section headings are real <h2>s (WCAG 1.3.1) but keep the card-header look. */
 .card-header h2 { font-size: 1rem; font-weight: 500; margin: 0; }
+/* Slider + number box pairs: the box is the labelled, accessible control. */
+.a11y-slider-pair .form-group { margin-bottom: 0.25rem; }
+.a11y-slider-pair legend { font-size: 1rem; margin-bottom: 0.25rem; }
 """
 
 A11Y_JS = """
@@ -235,10 +262,24 @@ document.addEventListener('DOMContentLoaded', function () {
     el.textContent = '';
     setTimeout(function () { el.textContent = msg; }, 50);
   }
+  // ion.rangeSlider exposes no ARIA (WCAG 4.1.2), so each slider is paired
+  // with a labelled number box and the slider itself is hidden from assistive
+  // tech and removed from the Tab order. It re-renders on every update, so
+  // this is re-applied whenever new slider markup appears.
+  function hideSlider(irs) {
+    irs.setAttribute('aria-hidden', 'true');
+    irs.querySelectorAll('[tabindex]').forEach(function (e) {
+      e.setAttribute('tabindex', '-1');
+    });
+  }
+  document.querySelectorAll('.irs').forEach(hideSlider);
+
   new MutationObserver(function (mutations) {
     mutations.forEach(function (m) {
       m.addedNodes.forEach(function (n) {
         if (n.nodeType !== 1) return;
+        if (n.matches('.irs')) hideSlider(n);
+        n.querySelectorAll('.irs').forEach(hideSlider);
         var note = n.matches('.shiny-notification') ? n
                    : n.querySelector('.shiny-notification');
         if (!note) return;
@@ -254,6 +295,72 @@ document.addEventListener('DOMContentLoaded', function () {
       });
     });
   }).observe(document.body, { childList: true, subtree: true });
+
+  // ---- Slider <-> number box sync. Box ids are <sliderId>__from / __to. ----
+  // The slider stays the value the server reads; boxes push into it.
+  function setBoxError(box, msg) {
+    var errId = box.id + '__err', err = document.getElementById(errId);
+    if (msg) {
+      if (!err) {
+        err = document.createElement('div');
+        err.id = errId;
+        err.className = 'text-danger small mt-1';
+        err.setAttribute('role', 'alert');
+        (box.closest('.form-group') || box.parentNode).appendChild(err);
+      }
+      err.textContent = msg;
+      box.setAttribute('aria-invalid', 'true');
+      box.setAttribute('aria-describedby', errId);
+    } else {
+      if (err) err.remove();
+      box.removeAttribute('aria-invalid');
+      box.removeAttribute('aria-describedby');
+    }
+  }
+  function boxName(box) {
+    var label = document.querySelector('label[for="' + box.id + '"]');
+    var text = label ? label.textContent.trim() : box.id;
+    var fs = box.closest('fieldset'), legend = fs && fs.querySelector('legend');
+    return legend ? legend.textContent.trim() + ' ' + text.toLowerCase() : text;
+  }
+  var $ = window.jQuery;
+  $(document).on('change', 'input[type=number][id$="__from"], input[type=number][id$="__to"]',
+    function () {
+      var box = this, m = box.id.match(/^(.*)__(from|to)$/);
+      var sid = m[1], part = m[2];
+      var slider = $(document.getElementById(sid)).data('ionRangeSlider');
+      if (!slider) return;
+      var v = parseFloat(box.value), lo = parseFloat(box.min), hi = parseFloat(box.max);
+      var name = boxName(box);
+      if (box.value.trim() === '' || isNaN(v)) {
+        return setBoxError(box, name + ' is required: enter a number from ' + lo + ' to ' + hi + '.');
+      }
+      if (v < lo || v > hi) {
+        return setBoxError(box, name + ' must be from ' + lo + ' to ' + hi + '.');
+      }
+      if (slider.options.type === 'double') {
+        var other = document.getElementById(sid + '__' + (part === 'from' ? 'to' : 'from'));
+        var ov = parseFloat(other.value);
+        if (!isNaN(ov) && (part === 'from' ? v > ov : v < ov)) {
+          return setBoxError(box, part === 'from'
+            ? 'Minimum cannot be greater than maximum.'
+            : 'Maximum cannot be less than minimum.');
+        }
+        setBoxError(other, null);
+      }
+      setBoxError(box, null);
+      var upd = {}; upd[part] = v;
+      slider.update(upd);   // fires 'change' on the slider -> Shiny gets the value
+    });
+  // Slider moved (drag, or after a box update snapped to the step): mirror it.
+  $(document).on('change', 'input.js-range-slider', function () {
+    var slider = $(this).data('ionRangeSlider');
+    if (!slider) return;
+    var f = document.getElementById(this.id + '__from');
+    var t = document.getElementById(this.id + '__to');
+    if (f) { f.value = slider.result.from; setBoxError(f, null); }
+    if (t) { t.value = slider.result.to; setBoxError(t, null); }
+  });
 
   // Server-driven aria-invalid / aria-describedby for form fields (WCAG 3.3.1).
   if (window.Shiny && Shiny.addCustomMessageHandler) {
@@ -763,10 +870,12 @@ with ui.card(fill=False, class_="mb-3"):
 with ui.card(fill=False, class_="mb-3"):
     ui.card_header(ui.h2("Map Options"))
     with ui.layout_column_wrap(width="280px", fill=False):
-        ui.input_slider("radius", "Radius (km)", 0.5, OSM_FETCH_RADIUS_KM, 1, step=0.5)
+        slider_with_box("radius", "Radius (km)", 0.5, OSM_FETCH_RADIUS_KM, 1,
+                        step=0.5)
 
         with ui.div():
-            ui.input_slider("score_max", "Max facility score", 0, 100, 100)
+            slider_with_box("score_max", "Max facility score", 0, 100, 100,
+                            step=1)
             # Only shown when a real score column is mapped. The JS condition
             # is evaluated client-side, so it works identically in shinylive.
             with ui.panel_conditional(
@@ -948,8 +1057,8 @@ with ui.card(full_screen=True):                 # no fixed height → no overlap
                             except Exception:
                                 val = (lo, hi)
                             items.append(core_ui.div(
-                                core_ui.input_slider(f"num_{_slug(c)}", c,
-                                                     min=lo, max=hi, value=val),
+                                slider_with_box(f"num_{_slug(c)}", c,
+                                                lo, hi, val),
                                 style="flex:1 1 260px; min-width:260px;"))
                     return core_ui.div(*items, class_="d-flex flex-wrap gap-3")
             
