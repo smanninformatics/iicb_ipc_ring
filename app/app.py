@@ -15,6 +15,7 @@
 
 import re
 import sys
+import html
 import traceback
 import math
 import json
@@ -259,6 +260,23 @@ def shape_svg(shape, color, size=14):
             f'<g fill="{color}" stroke="#222" stroke-width="1.2">{body}</g></svg>')
 
 
+def accessible_map_html(m, title):
+    """folium's standalone page fails axe: no <title>, no lang, zoom disabled
+    via the viewport meta, and no landmark (the map div becomes the page's
+    main region). Patch the rendered HTML."""
+    doc = m.get_root().render()
+    doc = re.sub(r"<html>", '<html lang="en">', doc, count=1)
+    # Solid attribution background keeps its links >= 4.5:1 over any tile.
+    doc = re.sub(r"<head>", f"<head><title>{html.escape(title)}</title>"
+                 "<style>.leaflet-control-attribution{background:#fff!important}"
+                 "</style>", doc, count=1)
+    doc = re.sub(r",\s*maximum-scale=1\.0,\s*user-scalable=no", "", doc, count=1)
+    doc = re.sub(r'<div class="folium-map"',
+                 f'<div role="main" aria-label="{html.escape(title, quote=True)}" '
+                 'class="folium-map"', doc, count=1)
+    return doc
+
+
 def _swatch(color, label, shape="circle"):
     return (f'<span style="display:inline-flex;align-items:center;margin-right:14px;'
             f'white-space:nowrap;gap:5px;">{shape_svg(shape, color, 13)}'
@@ -303,14 +321,47 @@ document.addEventListener('DOMContentLoaded', function () {
       e.setAttribute('tabindex', '-1');
     });
   }
+  // The slider's own (visually hidden) <input> has no visible label; the
+  // paired number box is the labelled control, so hide this one too.
+  function hideSliderInput(el) { el.setAttribute('aria-hidden', 'true'); }
   document.querySelectorAll('.irs').forEach(hideSlider);
+  document.querySelectorAll('input.js-range-slider').forEach(hideSliderInput);
+
+  // Shiny's data grid puts aria-multiselectable on a plain <table>, where it
+  // is not allowed (WCAG 4.1.2). Strip it whenever the grid (re)renders.
+  function fixGrids() {
+    document.querySelectorAll('table[aria-multiselectable]:not([role="grid"])')
+      .forEach(function (t) { t.removeAttribute('aria-multiselectable'); });
+  }
+  fixGrids();
+
+  // bslib's sidebar resize handle is a focusable role="separator" without the
+  // required aria-valuenow (WCAG 4.1.2): report the sidebar width in pixels.
+  function syncResizeHandles() {
+    document.querySelectorAll('.bslib-sidebar-resize-handle').forEach(function (h) {
+      var layout = h.closest('.bslib-sidebar-layout');
+      var sb = layout && layout.querySelector(':scope > .sidebar');
+      if (!sb) return;
+      var w = Math.round(sb.getBoundingClientRect().width);
+      h.setAttribute('aria-valuenow', String(w));
+      h.setAttribute('aria-valuetext', 'Sidebar width ' + w + ' pixels');
+    });
+  }
+  syncResizeHandles();
+  window.addEventListener('resize', syncResizeHandles);
+  ['keyup', 'pointerup', 'transitionend'].forEach(function (ev) {
+    document.addEventListener(ev, syncResizeHandles, true);
+  });
 
   new MutationObserver(function (mutations) {
+    fixGrids();
     mutations.forEach(function (m) {
       m.addedNodes.forEach(function (n) {
         if (n.nodeType !== 1) return;
         if (n.matches('.irs')) hideSlider(n);
         n.querySelectorAll('.irs').forEach(hideSlider);
+        if (n.matches('input.js-range-slider')) hideSliderInput(n);
+        n.querySelectorAll('input.js-range-slider').forEach(hideSliderInput);
         var note = n.matches('.shiny-notification') ? n
                    : n.querySelector('.shiny-notification');
         if (!note) return;
@@ -325,7 +376,8 @@ document.addEventListener('DOMContentLoaded', function () {
         }, 100);
       });
     });
-  }).observe(document.body, { childList: true, subtree: true });
+  }).observe(document.body, { childList: true, subtree: true, attributes: true,
+                              attributeFilter: ['aria-multiselectable'] });
 
   // ---- Slider <-> number box sync. Box ids are <sliderId>__from / __to. ----
   // The slider stays the value the server reads; boxes push into it.
@@ -975,7 +1027,9 @@ with ui.card(full_screen=True, height="560px"):
             cols = column_map()   # may be None when no facility file is loaded — that's fine
             try:
                 m = folium.Map(location=[loc["lat"], loc["lon"]], zoom_start=12)
+                # title= gives the focusable case pin an accessible name.
                 folium.Marker([loc["lat"], loc["lon"]], tooltip=loc["id"],
+                              title=f"Case location {loc['id']}",
                               icon=folium.Icon(color="blue", icon="user")).add_to(m)
                 folium.Circle([loc["lat"], loc["lon"]],
                               radius=input.radius() * 1000,
@@ -1046,7 +1100,7 @@ with ui.card(full_screen=True, height="560px"):
                          f"within {input.radius():g} km of case {loc['id']}")
                 return core_ui.TagList(
                     core_ui.tags.iframe(
-                        srcdoc=m.get_root().render(), title=title,
+                        srcdoc=accessible_map_html(m, title), title=title,
                         style="width:100%;height:440px;border:0;",
                         **{"aria-describedby": "map_text_note"}),
                     core_ui.tags.p(
