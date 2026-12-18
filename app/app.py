@@ -226,11 +226,42 @@ def process_osm_result(osm_result, lat, lon, max_radius):
         "amenity": osm_result["amenities"][mask],
     })
 
-def _swatch(color, label):
+# Score bands. Each band has a distinct marker SHAPE as well as a colour, so
+# the map never relies on colour alone (WCAG 1.4.1).
+BAND_HIGH, BAND_MID, BAND_LOW, BAND_NONE = (
+    "Score ≥ 80", "Score 50–79", "Score < 50", "Unscored")
+BAND_STYLE = {                  # band -> (fill colour, shape)
+    BAND_HIGH: ("#2e7d32", "circle"),
+    BAND_MID: ("orange", "square"),
+    BAND_LOW: ("red", "triangle"),
+    BAND_NONE: ("gray", "diamond"),
+}
+NO_SCORE_STYLE = ("cadetblue", "circle")   # facilities when no score column
+
+
+def score_band(score):
+    if pd.isna(score):
+        return BAND_NONE
+    return BAND_HIGH if score >= 80 else BAND_MID if score >= 50 else BAND_LOW
+
+
+def shape_svg(shape, color, size=14):
+    """Small inline SVG marker; decorative (the text label carries meaning)."""
+    c, e = size / 2, size - 1.5
+    body = {
+        "circle": f'<circle cx="{c}" cy="{c}" r="{c - 1.5}"/>',
+        "square": f'<rect x="2" y="2" width="{size - 4}" height="{size - 4}"/>',
+        "triangle": f'<polygon points="{c},1.5 {e},{e} 1.5,{e}"/>',
+        "diamond": f'<polygon points="{c},1 {size - 1},{c} {c},{size - 1} 1,{c}"/>',
+    }[shape]
+    return (f'<svg width="{size}" height="{size}" viewBox="0 0 {size} {size}" '
+            f'aria-hidden="true" focusable="false" style="display:block">'
+            f'<g fill="{color}" stroke="#222" stroke-width="1.2">{body}</g></svg>')
+
+
+def _swatch(color, label, shape="circle"):
     return (f'<span style="display:inline-flex;align-items:center;margin-right:14px;'
-            f'white-space:nowrap;">'
-            f'<span style="width:12px;height:12px;border-radius:50%;background:{color};'
-            f'display:inline-block;margin-right:5px;border:1px solid #555;"></span>'
+            f'white-space:nowrap;gap:5px;">{shape_svg(shape, color, 13)}'
             f'{label}</span>')
 
 # ---------------------------------------------------------------- a11y assets
@@ -384,11 +415,8 @@ document.addEventListener('DOMContentLoaded', function () {
 LEGEND_HTML = (
     '<div style="display:flex;flex-wrap:wrap;row-gap:4px;font-size:0.85em;'
     'margin-top:8px;border-top:1px solid #eee;padding-top:6px;">'
-    + _swatch("#2e7d32", "Score ≥ 80")
-    + _swatch("orange", "Score 50–79")
-    + _swatch("red", "Score < 50")
-    + _swatch("gray", "Unscored")
-    + _swatch("cadetblue", "No score column")
+    + "".join(_swatch(col, band, shp) for band, (col, shp) in BAND_STYLE.items())
+    + _swatch(NO_SCORE_STYLE[0], "No score column", NO_SCORE_STYLE[1])
     + _swatch("blue", "Case location")
     + _swatch("purple", "OSM facility")
     + "</div>"
@@ -967,25 +995,29 @@ with ui.card(full_screen=True, height="560px"):
                     if cols["score"] and cols["score"] in ring.columns:
                         scores = pd.to_numeric(ring[cols["score"]],
                                                errors="coerce").values
-                        colors = np.select(
-                            [pd.isna(scores), scores < 50, scores < 80],
-                            ["gray", "red", "orange"], default="green")
+                        bands = [score_band(sc) for sc in scores]
+                        styles = [BAND_STYLE[bd] for bd in bands]
                         labels = [
-                            (f"{ids[i]}: {scores[i]:.1f} ({dists[i]:.2f} km)"
+                            (f"{ids[i]}: {scores[i]:.1f}, {bands[i]} ({dists[i]:.2f} km)"
                              if not pd.isna(scores[i])
-                             else f"{ids[i]} — unscored ({dists[i]:.2f} km)")
+                             else f"{ids[i]}: unscored ({dists[i]:.2f} km)")
                             for i in range(len(ring))]
                     else:
-                        colors = np.full(len(ring), "cadetblue")
+                        styles = [NO_SCORE_STYLE] * len(ring)
                         labels = [f"{ids[i]} ({dists[i]:.2f} km)"
                                   for i in range(len(ring))]
 
                     container = (MarkerCluster().add_to(m)
                                  if len(ring) > CLUSTER_THRESHOLD else m)
                     for i in range(len(ring)):
-                        folium.CircleMarker(
-                            [lats[i], lons_arr[i]], radius=6, color=colors[i],
-                            fill=True, fill_opacity=0.85, tooltip=labels[i],
+                        color, shape = styles[i]
+                        # keyboard=False: hundreds of tab stops inside the map would
+                        # be a trap; the Facilities table is the keyboard equivalent.
+                        folium.Marker(
+                            [lats[i], lons_arr[i]], tooltip=labels[i], keyboard=False,
+                            icon=folium.DivIcon(html=shape_svg(shape, color),
+                                                icon_size=(14, 14),
+                                                icon_anchor=(7, 7)),
                         ).add_to(container)
 
                     # table row selection -> bold highlight ring
@@ -1006,7 +1038,21 @@ with ui.card(full_screen=True, height="560px"):
                         tooltip=f"OSM: {row['name']} ({row['amenity']})",
                     ).add_to(m)
 
-                return core_ui.HTML(m._repr_html_())
+                # Own iframe (not folium's _repr_html_) so it has an accessible
+                # name (WCAG 2.4.1/4.1.2) and no hidden "Trust Notebook" text.
+                n_fac = len(ring) if cols is not None else 0
+                title = (f"Map of {n_fac} uploaded facilities and "
+                         f"{len(plotted_osm_data())} OpenStreetMap facilities "
+                         f"within {input.radius():g} km of case {loc['id']}")
+                return core_ui.TagList(
+                    core_ui.tags.iframe(
+                        srcdoc=m.get_root().render(), title=title,
+                        style="width:100%;height:440px;border:0;",
+                        **{"aria-describedby": "map_text_note"}),
+                    core_ui.tags.p(
+                        "Every point on this map is also listed in the "
+                        "Facilities and OpenStreetMap facilities tables below.",
+                        id="map_text_note", class_="small text-muted mt-2 mb-0"))
             except Exception:
                 traceback.print_exc()          # full detail goes to the server log
                 return core_ui.div(
@@ -1129,8 +1175,42 @@ with ui.card(full_screen=True):                 # no fixed height → no overlap
         if df.empty:
             return render.DataGrid(pd.DataFrame())
         cols = column_map()
-        front = [c for c in [cols["id"], cols["score"], cols["date"], "distance"]
+        if cols["score"] and cols["score"] in df.columns:
+            df = df.copy()
+            df["Score band"] = [score_band(v) for v in
+                                pd.to_numeric(df[cols["score"]], errors="coerce")]
+        front = [c for c in [cols["id"], cols["score"], "Score band",
+                             cols["date"], "distance"]
                  if c and c in df.columns]
         df = df[front + [c for c in df.columns if c not in front]]
         return render.DataGrid(df, filters=False, height="360px",
                                width="100%", selection_mode="rows")
+
+
+# ---- OSM facilities as text (Section 508: map points must exist as text) ----
+with ui.card(full_screen=True):
+    ui.card_header(ui.h2("OpenStreetMap facilities"))
+
+    @render.text
+    def osm_table_note():
+        if case_location.get() is None:
+            return "Set a case location to list nearby OpenStreetMap facilities."
+        if not input.osm():
+            return "OpenStreetMap facilities are turned off in Map Options."
+        if osm_loading():
+            return "Loading OpenStreetMap facilities…"
+        n = len(plotted_osm_data())
+        return (f"{n} OpenStreetMap facilities within {input.radius():g} km "
+                "(excluding any at the same location as an uploaded facility).")
+
+    @render.data_frame
+    def osm_results():
+        osm = plotted_osm_data()
+        if osm.empty:
+            return render.DataGrid(pd.DataFrame())
+        out = pd.DataFrame({
+            "Name": osm["name"].values,
+            "Type": osm["amenity"].values,
+            "Distance (km)": osm["distance"].round(2).values,
+        }).sort_values("Distance (km)", ignore_index=True)
+        return render.DataGrid(out, height="300px", width="100%")
