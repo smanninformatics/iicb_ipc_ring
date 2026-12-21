@@ -38,10 +38,10 @@ IS_PYODIDE = sys.platform == "emscripten"             # True inside shinylive
 if not IS_PYODIDE:
     import atexit
     from concurrent.futures import ThreadPoolExecutor
-    executor = ThreadPoolExecutor(max_workers=2)
+    executor = ThreadPoolExecutor(max_workers=4)   # geocoding only
     _ = atexit.register(executor.shutdown, wait=False)  # assign — Express collects
 else:
-    executor = None   # no OS threads in WASM; HTTP uses async browser fetch
+    executor = None   # no OS threads in WASM; geocoding uses async browser fetch
 
 # ---------------------------------------------------------------- config
 CLUSTER_THRESHOLD = 400       # above this many markers, wrap in MarkerCluster
@@ -51,16 +51,21 @@ OSM_FETCH_RADIUS_KM = 20      # max slider radius
 OSM_RADIUS_BUCKETS_KM = (5, 10, 20)
 OSM_AMENITIES = ("hospital", "clinic", "doctors", "pharmacy")
 
-# Public Overpass endpoints. The main server is frequently overloaded, so we
-# "hedge": start the first, and if it hasn't answered after OVERPASS_HEDGE_S,
-# also start the next one. First successful response wins.
+# Public Overpass endpoints. OSM queries run IN THE USER'S BROWSER (see
+# OSM_FETCH_JS) on both GitHub Pages and Posit Connect: Overpass rate-limits per
+# IP and deprioritises server/automated traffic, so querying from one shared
+# Connect server IP was much slower than each user's own browser.
+# Hedge: start the first mirror; if no answer after OVERPASS_HEDGE_S, also start
+# the next. Each mirror retries busy/timeout replies with exponential backoff
+# until OVERPASS_DEADLINE_S. First good response wins.
 OVERPASS_URLS = (
     "https://overpass-api.de/api/interpreter",
     "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
     "https://overpass.private.coffee/api/interpreter",
 )
 OVERPASS_HEDGE_S = 5
-OVERPASS_TIMEOUT_S = 40
+OVERPASS_TIMEOUT_S = 40        # per attempt
+OVERPASS_DEADLINE_S = 90       # overall, across retries and mirrors
 NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
 USER_AGENT = "iicb-ipc-ring-map/1.0"   # used server-side; browsers set their own
 PREVIEW_ROWS = 200
@@ -151,67 +156,34 @@ async def _http_text(url, data=None, timeout=OVERPASS_TIMEOUT_S):
     return await loop.run_in_executor(executor, _go_sync)
 
 
-async def _overpass_hedged(query):
-    """Query Overpass mirrors with staggered starts; return first good JSON."""
-    pending, errors = set(), []
-    urls = list(OVERPASS_URLS)
-
-    async def _one(u):
-        return json.loads(await _http_text(u, {"data": query}))
-
-    try:
-        while urls or pending:
-            if urls:
-                pending.add(asyncio.ensure_future(_one(urls.pop(0))))
-            done, pending = await asyncio.wait(
-                pending, timeout=OVERPASS_HEDGE_S if urls else None,
-                return_when=asyncio.FIRST_COMPLETED)
-            for t in done:
-                if t.exception() is None:
-                    return t.result()
-                errors.append(t.exception())
-        raise IOError(f"All Overpass endpoints failed: {errors}")
-    finally:
-        for t in pending:
-            t.cancel()
+_osm_raw_cache = {}   # (lat_r, lon_r, radius_m) -> parsed arrays or None (this session)
 
 
-_osm_raw_cache = {}   # (lat_r, lon_r, radius_m) -> parsed arrays (per session/process)
-
-
-async def fetch_osm(lat_rounded, lon_rounded, radius_m):
-    """Fetch OSM healthcare POIs (nodes + way/relation centroids)."""
-    key = (lat_rounded, lon_rounded, radius_m)
-    if key in _osm_raw_cache:
-        return _osm_raw_cache[key]
+def overpass_query(lat_rounded, lon_rounded, radius_m):
     amen = "|".join(OSM_AMENITIES)
-    query = (f'[out:json][timeout:{OVERPASS_TIMEOUT_S - 5}];'
-             f'nwr["amenity"~"^({amen})$"]'
-             f'(around:{radius_m},{lat_rounded},{lon_rounded});'
-             f'out center tags;')
-    try:
-        elements = (await _overpass_hedged(query)).get("elements", [])
-    except Exception:
-        return "error"
+    return (f'[out:json][timeout:{OVERPASS_TIMEOUT_S - 5}];'
+            f'nwr["amenity"~"^({amen})$"]'
+            f'(around:{radius_m},{lat_rounded},{lon_rounded});'
+            f'out center tags;')
+
+
+def parse_osm_rows(rows):
+    """Browser-compacted Overpass elements [[lat, lon, name, amenity], ...] ->
+    arrays used by process_osm_result (None when there are no facilities)."""
     lats, lons, names, amens = [], [], [], []
-    for el in elements:
-        if "lat" in el:
-            la, lo = el["lat"], el["lon"]
-        elif "center" in el:
-            la, lo = el["center"]["lat"], el["center"]["lon"]
-        else:
+    for row in rows or []:
+        try:
+            la, lo = float(row[0]), float(row[1])
+        except (TypeError, ValueError, IndexError):
             continue
-        tags = el.get("tags", {})
         lats.append(la); lons.append(lo)
-        names.append(tags.get("name", "Facility"))
-        amens.append(tags.get("amenity", "healthcare"))
+        names.append(str(row[2]) if len(row) > 2 and row[2] else "Facility")
+        amens.append(str(row[3]) if len(row) > 3 and row[3] else "healthcare")
     if not lats:
         return None
-    result = {"lats": np.array(lats), "lons": np.array(lons),
-              "names": np.array(names, dtype=object),
-              "amenities": np.array(amens, dtype=object)}
-    _osm_raw_cache[key] = result
-    return result
+    return {"lats": np.array(lats), "lons": np.array(lons),
+            "names": np.array(names, dtype=object),
+            "amenities": np.array(amens, dtype=object)}
 
 
 def process_osm_result(osm_result, lat, lon, max_radius):
@@ -464,6 +436,116 @@ document.addEventListener('DOMContentLoaded', function () {
 });
 """
 
+OSM_FETCH_JS = """
+document.addEventListener('DOMContentLoaded', function () {
+  if (!(window.Shiny && Shiny.addCustomMessageHandler)) return;
+  var TRANSIENT = [429, 502, 503, 504];
+  var current = null;   // AbortController for the in-flight request
+
+  function sleep(ms, signal) {
+    return new Promise(function (resolve, reject) {
+      var t = setTimeout(resolve, ms);
+      signal.addEventListener('abort', function () {
+        clearTimeout(t); reject(new Error('aborted'));
+      }, { once: true });
+    });
+  }
+
+  // One HTTP attempt. Returns {data} on success, else {retry, error}.
+  async function attempt(url, body, timeoutMs, signal) {
+    var ctl = new AbortController();
+    var onAbort = function () { ctl.abort(); };
+    signal.addEventListener('abort', onAbort, { once: true });
+    var timer = setTimeout(function () { ctl.abort(); }, timeoutMs);
+    try {
+      var r = await fetch(url, {
+        method: 'POST', body: body, signal: ctl.signal,
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' } });
+      var text = await r.text();
+      if (!r.ok) {
+        return { retry: TRANSIENT.indexOf(r.status) >= 0, error: 'HTTP ' + r.status };
+      }
+      var data;
+      try { data = JSON.parse(text); }
+      catch (e) { return { retry: true, error: 'server returned an error page' }; }
+      // Overpass reports query timeouts / overload in "remark" with partial
+      // data. Never treat that as a complete answer.
+      if (data.remark && /error|timed out/i.test(data.remark)) {
+        return { retry: true, error: data.remark };
+      }
+      return { data: data };
+    } catch (e) {
+      if (signal.aborted) throw e;
+      return { retry: true, error: 'no response' };
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', onAbort);
+    }
+  }
+
+  // Retry one mirror with exponential backoff (+ jitter) until the deadline.
+  async function mirror(url, msg, signal, deadline) {
+    var body = 'data=' + encodeURIComponent(msg.query), wait = 2000, last = '';
+    while (Date.now() < deadline) {
+      var left = deadline - Date.now();
+      var res = await attempt(url, body, Math.min(msg.attempt_timeout_s * 1000, left), signal);
+      if (res.data) return res.data;
+      last = res.error;
+      if (!res.retry) break;
+      left = deadline - Date.now();
+      if (left <= 0) break;
+      await sleep(Math.min(wait + Math.random() * 500, left), signal);
+      wait = Math.min(wait * 2, 16000);
+    }
+    throw new Error(url + ': ' + last);
+  }
+
+  // Staggered mirrors; a mirror that gives up early brings in the next now.
+  function hedged(msg, signal) {
+    var deadline = Date.now() + msg.deadline_s * 1000;
+    return new Promise(function (resolve, reject) {
+      var n = msg.urls.length, started = 0, failed = 0, done = false, errors = [];
+      function start() {
+        if (done || started >= n) return;
+        var url = msg.urls[started++];
+        mirror(url, msg, signal, deadline).then(function (d) {
+          if (!done) { done = true; resolve(d); }
+        }, function (e) {
+          errors.push(String(e.message || e));
+          if (signal.aborted) { done = true; reject(e); return; }
+          if (++failed === n) { done = true; reject(new Error(errors.join('; '))); }
+          else start();
+        });
+      }
+      start();
+      for (var i = 1; i < n; i++) setTimeout(start, i * msg.hedge_s * 1000);
+    });
+  }
+
+  Shiny.addCustomMessageHandler('osm_fetch', function (msg) {
+    if (current) current.abort();          // newest request supersedes
+    var ctl = current = new AbortController();
+    hedged(msg, ctl.signal).then(function (data) {
+      if (ctl.signal.aborted) return;
+      var rows = [];
+      (data.elements || []).forEach(function (el) {
+        var c = (el.lat !== undefined) ? el : el.center;
+        if (!c) return;
+        var t = el.tags || {};
+        rows.push([c.lat, c.lon, t.name || 'Facility', t.amenity || 'healthcare']);
+      });
+      Shiny.setInputValue('osm_result', { id: msg.id, ok: true, rows: rows },
+                          { priority: 'event' });
+    }, function (err) {
+      if (ctl.signal.aborted) return;
+      Shiny.setInputValue('osm_result',
+        { id: msg.id, ok: false, error: String(err.message || err) },
+        { priority: 'event' });
+    });
+  });
+});
+"""
+
 LEGEND_HTML = (
     '<div style="display:flex;flex-wrap:wrap;row-gap:4px;font-size:0.85em;'
     'margin-top:8px;border-top:1px solid #eee;padding-top:6px;">'
@@ -692,45 +774,28 @@ def get_osm_data():
 def osm_loading():
     return osm_cache.get()["loading"]
 
-# ---------------------------------------------------------------- OSM async
-@reactive.extended_task
-async def fetch_osm_async(lat, lon, max_radius):
-    lat_r, lon_r = round(lat, 2), round(lon, 2)
+# ---------------------------------------------------------------- OSM fetch
+# The browser performs the Overpass request (OSM_FETCH_JS) and reports back via
+# input.osm_result. Only the latest request id is accepted; older ones are stale.
+_osm_req = {"id": 0, "pending": None}   # per session (Express runs per session)
+
+
+def _apply_osm(lat, lon, radius, result):
+    osm_cache.set({"lat": lat, "lon": lon, "radius": radius,
+                   "data": process_osm_result(result, lat, lon, radius),
+                   "loading": False})
+
+
+async def _start_osm_fetch(loc, radius_km):
+    bucket = osm_bucket_km(radius_km)
+    lat_r, lon_r = round(loc["lat"], 2), round(loc["lon"], 2)
     # +1.5 km pad covers the ≤~0.8 km offset introduced by rounding.
-    radius_m = int(max_radius * 1000 + 1500)
-    result = await fetch_osm(lat_r, lon_r, radius_m)
-    if result == "error":
-        return lat, lon, None, pd.DataFrame()
-    # Coordinates travel WITH the result — fixes stale-cache race on location change.
-    return lat, lon, max_radius, process_osm_result(result, lat, lon, max_radius)
-
-
-@reactive.effect
-def update_osm_cache():
-    res = fetch_osm_async.result()
-    if res is not None:
-        lat, lon, radius, df = res
-        with reactive.isolate():   # react ONLY to new task results
-            loc = case_location.get()
-            osm_on = input.osm()
-            want = input.radius()
-        if loc is None or (loc["lat"], loc["lon"]) != (lat, lon):
-            return   # stale result for a previous location
-        if radius is None:
-            ui.notification_show(
-                "OpenStreetMap servers are busy or unreachable — try "
-                "'Refresh OSM' in a moment.", type="warning", duration=6)
-            with reactive.isolate():
-                prev = osm_cache.get()
-            osm_cache.set({**prev, "loading": False})
-            return
-        osm_cache.set({"lat": lat, "lon": lon, "radius": radius,
-                       "data": df, "loading": False})
-        if osm_on and want > radius:   # slider moved past bucket mid-fetch
-            _start_osm_fetch(loc, want)
-
-
-def _start_osm_fetch(loc, radius_km):
+    radius_m = int(bucket * 1000 + 1500)
+    key = (lat_r, lon_r, radius_m)
+    if key in _osm_raw_cache:                      # already fetched this session
+        _osm_req["pending"] = None
+        _apply_osm(loc["lat"], loc["lon"], bucket, _osm_raw_cache[key])
+        return
     with reactive.isolate():
         prev = osm_cache.get()
     same_place = (prev["lat"], prev["lon"]) == (loc["lat"], loc["lon"])
@@ -739,31 +804,58 @@ def _start_osm_fetch(loc, radius_km):
                    "radius": prev["radius"] if same_place else 0,
                    "data": prev["data"] if same_place else pd.DataFrame(),
                    "loading": True})
-    # ExtendedTask QUEUES calls made while a run is in flight, so a slow/hung
-    # request would make Refresh or a new location wait behind it. Supersede it.
-    fetch_osm_async.cancel()
-    fetch_osm_async(loc["lat"], loc["lon"], osm_bucket_km(radius_km))
+    _osm_req["id"] += 1
+    _osm_req["pending"] = {"id": _osm_req["id"], "lat": loc["lat"],
+                           "lon": loc["lon"], "radius": bucket, "key": key}
+    await get_current_session().send_custom_message("osm_fetch", {
+        "id": _osm_req["id"], "query": overpass_query(lat_r, lon_r, radius_m),
+        "urls": list(OVERPASS_URLS), "hedge_s": OVERPASS_HEDGE_S,
+        "attempt_timeout_s": OVERPASS_TIMEOUT_S,
+        "deadline_s": OVERPASS_DEADLINE_S})
+
+
+@reactive.effect
+@reactive.event(input.osm_result)
+async def receive_osm_result():
+    msg = input.osm_result() or {}
+    pend = _osm_req["pending"]
+    if pend is None or msg.get("id") != pend["id"]:
+        return                                     # superseded request
+    _osm_req["pending"] = None
+    loc = case_location.get()
+    if loc is None or (loc["lat"], loc["lon"]) != (pend["lat"], pend["lon"]):
+        return                                     # location changed meanwhile
+    if not msg.get("ok"):
+        ui.notification_show(
+            "OpenStreetMap servers are busy or unreachable — try "
+            "'Refresh OSM' in a moment.", type="warning", duration=6)
+        osm_cache.set({**osm_cache.get(), "loading": False})
+        return
+    result = parse_osm_rows(msg.get("rows"))
+    _osm_raw_cache[pend["key"]] = result
+    _apply_osm(pend["lat"], pend["lon"], pend["radius"], result)
+    if input.osm() and input.radius() > pend["radius"]:
+        await _start_osm_fetch(loc, input.radius())   # slider moved past bucket
 
 
 @reactive.effect
 @reactive.event(case_location, input.osm, input.radius)
-def trigger_osm_fetch():
+async def trigger_osm_fetch():
     if not input.osm():
         return
     loc = case_location.get()
     if loc is None:
         return
-    with reactive.isolate():
-        cache = osm_cache.get()
+    cache = osm_cache.get()
     if (cache["lat"] == loc["lat"] and cache["lon"] == loc["lon"]
             and (cache["loading"] or cache["radius"] >= input.radius())):
         return   # already fetched (or fetching) enough for this radius
-    _start_osm_fetch(loc, input.radius())
+    await _start_osm_fetch(loc, input.radius())
 
 
 @reactive.effect
 @reactive.event(input.refresh_osm)
-def manual_osm_refresh():
+async def manual_osm_refresh():
     loc = case_location.get()
     if loc is None:
         ui.notification_show("Set a case location first.", type="warning")
@@ -774,7 +866,7 @@ def manual_osm_refresh():
     _osm_raw_cache.clear()
     osm_cache.set({"lat": None, "lon": None, "radius": 0,
                    "data": pd.DataFrame(), "loading": False})
-    _start_osm_fetch(loc, input.radius())
+    await _start_osm_fetch(loc, input.radius())
 
 @reactive.extended_task
 async def geocode_async(query):
@@ -881,7 +973,8 @@ def clear_all_filters():
 
 # ---------------------------------------------------------------- UI
 ui.page_opts(title="IPC Ring Mapper", fillable=False, lang="en")
-ui.head_content(ui.tags.style(A11Y_CSS), ui.tags.script(A11Y_JS))
+ui.head_content(ui.tags.style(A11Y_CSS), ui.tags.script(A11Y_JS),
+                ui.tags.script(OSM_FETCH_JS))
 
 # ---- sidebar: facility data only ----
 with ui.sidebar(width=340):
