@@ -1,10 +1,12 @@
-# Pinned dependencies for the Posit Connect deployment (Python 3.12).
-# Generated with: uv pip compile requirements.txt -p 3.12 --no-header --no-annotate
+# Pinned dependencies for the Posit Connect deployment (Python 3.11 — the
+# Connect server's runtime; numpy 2.5+ needs 3.12, so numpy is held at 2.4.x).
+# Generated with: uv pip compile requirements.txt -p 3.11 --no-header --no-annotate
 # requirements.txt stays unpinned on purpose: Shinylive (GitHub Pages) supplies
 # its own Pyodide builds of pandas/numpy, and exact pins can fail to install there.
 # After editing requirements.txt, regenerate this file AND manifest.json:
 #   rsconnect write-manifest shiny . -r requirements-connect.txt \
-#     --override-python-version 3.12 -o
+#     --override-python-version 3.11.3 -o
+#   (then set "requires" to "==3.11.*" in manifest.json so any 3.11.x is accepted)
 
 annotated-types==0.8.0
 anyio==4.16.0
@@ -24,7 +26,7 @@ markupsafe==3.0.4
 mdit-py-plugins==0.8.0
 mdurl==0.1.2
 narwhals==2.31.0
-numpy==2.5.5
+numpy==2.4.6
 opentelemetry-api==1.46.2
 orjson==3.13.0
 packaging==26.4
@@ -37,7 +39,6 @@ python-dateutil==4.0.0
 python-multipart==0.0.36
 questionary==2.1.1
 requests==2.34.2
-setuptools==84.2.1
 shiny==1.10.1
 shinychat==0.8.0
 starlette==1.10.0

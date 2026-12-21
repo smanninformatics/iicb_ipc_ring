@@ -6,7 +6,7 @@
     "entrypoint": "shiny.express.app:app_2e_py"
   },
   "python": {
-    "version": "3.12.16",
+    "version": "3.11.3",
     "package_manager": {
       "name": "pip",
       "version": "",
@@ -15,12 +15,12 @@
   },
   "environment": {
     "python": {
-      "requires": "==3.12.*"
+      "requires": "==3.11.*"
     }
   },
   "files": {
     "requirements-connect.txt": {
-      "checksum": "b4e6d4785d959a0d31d345cdb6faeeaf"
+      "checksum": "8c968df83b8ecce6f13593b5da5cac59"
     },
     "app.py": {
       "checksum": "177ea415c4ae594fd16535e7e10a15a6"
