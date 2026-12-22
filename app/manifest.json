@@ -23,7 +23,10 @@
       "checksum": "8c968df83b8ecce6f13593b5da5cac59"
     },
     "app.py": {
-      "checksum": "177ea415c4ae594fd16535e7e10a15a6"
+      "checksum": "371dca1d8e5358c377bc45b82d6f4d30"
+    },
+    "cdc_branding.py": {
+      "checksum": "8c5c9728ab4c674a6b00404e61b46c73"
     },
     "requirements.txt": {
       "checksum": "de6c2da9d7dab0edb5a1c5b7c7f69d2b"

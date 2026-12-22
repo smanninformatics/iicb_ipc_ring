@@ -32,6 +32,8 @@ from shiny.session import get_current_session
 from shiny import ui as core_ui                       # returns HTML (for renders)
 from shiny.express import input, render, ui           # context managers (page)
 
+import cdc_branding                                   # CDC TP5 header/footer
+
 # ---------------------------------------------------------------- environment
 IS_PYODIDE = sys.platform == "emscripten"             # True inside shinylive
 
@@ -972,8 +974,12 @@ def clear_all_filters():
     ui.update_selectize("cat_picker", selected=[])
 
 # ---------------------------------------------------------------- UI
-ui.page_opts(title="IPC Ring Mapper", fillable=False, lang="en")
-ui.head_content(ui.tags.style(A11Y_CSS), ui.tags.script(A11Y_JS),
+# CDC branding: page_fn wraps Shiny's sidebar page in the TP5 header/footer;
+# the header carries the app title as the page's <h1>.
+ui.page_opts(title="IPC Ring Mapper", fillable=False, lang="en",
+             page_fn=cdc_branding.page_fn)
+ui.head_content(*cdc_branding.head_tags(),
+                ui.tags.style(A11Y_CSS), ui.tags.script(A11Y_JS),
                 ui.tags.script(OSM_FETCH_JS))
 
 # ---- sidebar: facility data only ----
